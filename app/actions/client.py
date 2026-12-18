@@ -218,12 +218,22 @@ async def _read_capped(response: httpx.Response) -> bytes:
             if len(body) > MAX_FEED_BYTES:
                 raise too_large
 
+    read = 0
     try:
         async for chunk in response.aiter_raw():
+            # The bytes read are capped too: some unpack to nothing (a gzip header's file name has no length limit).
+            read += len(chunk)
+            if read > MAX_FEED_BYTES:
+                raise too_large
             pieces = [chunk]
             for unpacker in unpackers:
                 pieces = unpacker.unpack(pieces)
             add(pieces)
+            if unpackers and unpackers[0].ended:
+                break  # what follows the end of the compressed feed isn't read; httpx ignores it too
+        if any(unpacker.started and not unpacker.ended for unpacker in unpackers):
+            # Cut short, by a proxy whose upstream died, say: a broken connection, retried, not a bad body.
+            raise zlib.error("the compressed feed ended early")
     except zlib.error as e:
         raise httpx.DecodingError(str(e)) from None  # as httpx raises it
     return bytes(body)
@@ -238,8 +248,15 @@ class _Unpacker:
         self.started = False
         self.unpack_object = zlib.decompressobj(zlib.MAX_WBITS | 16 if encoding == "gzip" else zlib.MAX_WBITS)
 
+    @property
+    def ended(self) -> bool:
+        return self.unpack_object.eof
+
     def unpack(self, pieces):
         for piece in pieces:
+            if self.ended:
+                # Past the end, zlib would keep it, uncounted: dropped, as httpx ignores it.
+                continue
             if not self.started and piece and self.encoding == "deflate":
                 self.started = True
                 try:
