@@ -3,6 +3,7 @@
 Scenarios follow cdip-integrations/navsat/navsat_v2_migration.feature. A fake NAVSAT feed (below) answers
 the way the v1 connector's sample shows, with failures tests can switch on.
 """
+import asyncio
 import json
 import logging
 import traceback
@@ -18,6 +19,7 @@ import stamina
 from gundi_client_v2.errors import AuthenticationError, GundiAPIError
 from gundi_core.events import LogLevel
 
+from app import settings
 from app.actions import client, handlers
 from app.actions.configurations import PullObservationsConfig
 from app.services.errors import (
@@ -131,6 +133,7 @@ def navsat(mocker):
     mocker.patch.object(handlers, "_now", side_effect=lambda: fake.now)
     with respx.mock(assert_all_called=False) as mock:
         mock.get(FEED_URL).mock(side_effect=fake.handle)
+        fake.router = mock  # for a test to route another host
         yield fake
 
 
@@ -1320,6 +1323,100 @@ async def test_a_url_that_cant_be_used_is_a_configuration_error(navsat, state, s
         await pull(integration)
     assert_no_secret(caught.value)
     assert navsat.requests == 0
+
+
+# The outbound URL policy on the pull (Chris's review on #1): the saved feed URL is set by whoever edits the
+# connection, so with EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES on it's checked, and each redirect, before it's sent.
+
+@pytest.fixture
+def url_policy_on(mocker):
+    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES", True)
+    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_ALLOWLIST", [])
+
+
+def resolve(mocker, addresses):
+    """Resolve each host to its address ({host: address}), or raise the exception given for it."""
+    async def lookup(host):
+        answer = addresses[host]
+        if isinstance(answer, list):
+            answer = answer.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return [answer]
+    return mocker.patch("app.services.url_policy._resolve_addresses", AsyncMock(side_effect=lookup))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowlist, address, refusal", [
+    ([], "169.254.169.254", "private or reserved"),
+    (["ws.navsat.co.cr"], "93.184.216.34", "allowlist"),
+])
+async def test_a_pull_refuses_a_feed_url_the_policy_doesnt_allow(mocker, navsat, state, sent, warnings, integration,
+                                                                url_policy_on, allowlist, address, refusal):
+    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_ALLOWLIST", allowlist)
+    resolver = resolve(mocker, {"ws.navsat.example": address})
+    navsat.vehicles = [vehicle("1")]
+    with pytest.raises(IntegrationConfigurationError) as caught:
+        await pull(integration)
+    assert refusal in caught.value.message
+    assert caught.value.message.endswith(" Check the NAVSAT feed URL in the connection's Authentication settings.")
+    assert_no_secret(caught.value.message)
+    assert_no_secret("".join(traceback.format_exception(caught.value)))
+    assert resolver.call_count == (0 if allowlist else 1)  # not retried: it would be refused the same way
+    assert navsat.requests == 0 and sent.call_count == 0
+    assert state.lock(integration) not in state.values
+
+
+@pytest.mark.asyncio
+async def test_a_pull_checks_each_redirect_before_following_it(mocker, navsat, state, sent, warnings, integration,
+                                                              url_policy_on):
+    resolve(mocker, {"ws.navsat.example": "93.184.216.34", "internal.example": "10.0.0.5"})
+    navsat.answers = [httpx.Response(302, headers={"location": "https://internal.example/ws/feed/ACCOUNT0/K3Y0"})]
+    internal = navsat.router.route(host="internal.example").respond(200, json=[vehicle("1")])
+    with pytest.raises(IntegrationConfigurationError) as caught:
+        await pull(integration)
+    assert "private or reserved" in caught.value.message
+    assert_no_secret(caught.value.message)
+    assert navsat.requests == 1 and not internal.called and sent.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [OSError("Name or service not known"), asyncio.TimeoutError()])
+async def test_a_feed_host_that_cant_be_resolved_is_retried_then_unreachable(mocker, navsat, state, sent, warnings,
+                                                                            integration, url_policy_on, failure):
+    resolver = resolve(mocker, {"ws.navsat.example": failure})
+    with pytest.raises(IntegrationConnectionError) as caught:
+        await pull(integration)
+    assert caught.value.message == "NAVSAT couldn't be reached"
+    assert resolver.call_count == 3 and navsat.requests == 0
+
+
+@pytest.mark.asyncio
+async def test_a_feed_host_that_resolves_on_a_retry_is_pulled(mocker, navsat, state, sent, warnings, integration,
+                                                             url_policy_on):
+    resolve(mocker, {"ws.navsat.example": [OSError("blip"), "93.184.216.34"]})
+    navsat.vehicles = [vehicle("1")]
+    result = await pull(integration)
+    assert result["observations_sent"] == 1 and navsat.requests == 1
+
+
+@pytest.mark.asyncio
+async def test_a_pull_reads_a_feed_url_the_policy_allows(mocker, navsat, state, sent, warnings, integration,
+                                                        url_policy_on):
+    resolver = resolve(mocker, {"ws.navsat.example": "93.184.216.34"})
+    navsat.vehicles = [vehicle("1")]
+    result = await pull(integration)
+    assert result["observations_sent"] == 1 and resolver.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_pull_doesnt_check_the_feed_url_with_the_policy_off(mocker, navsat, state, sent, warnings,
+                                                                   integration):
+    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES", False)
+    resolver = resolve(mocker, {"ws.navsat.example": "169.254.169.254"})
+    navsat.vehicles = [vehicle("1")]
+    result = await pull(integration)
+    assert result["observations_sent"] == 1 and not resolver.called
 
 
 # Runs don't overlap

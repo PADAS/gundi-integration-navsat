@@ -9,6 +9,7 @@ then have nothing to quote. These errors carry no `request` or `response` either
 import json
 import logging
 import math
+import zlib
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional
 
@@ -18,6 +19,13 @@ from pydantic.datetime_parse import parse_datetime
 # v1's timeouts (requests' connect, read).
 DEFAULT_TIMEOUT = httpx.Timeout(20.0, connect=3.1)
 MAX_REDIRECTS = 5
+# The most of a feed read, unpacked: past it the fetch fails, so a URL serving gigabytes (or a small body that
+# unpacks to that) can't fill the memory of the runner, which every NAVSAT connection shares. A real feed is about
+# 400 bytes a vehicle: a 2,000-vehicle fleet's is under 1 MB.
+MAX_FEED_BYTES = 20 * 1024 * 1024
+# The most one step of unpacking a compressed feed gives: httpx unpacks each network read whole, and a 64 KB read
+# can unpack to 64 MB, so the feed is unpacked here, past the cap by at most this.
+UNPACK_STEP_BYTES = 64 * 1024
 
 # httpx logs every request's full URL at INFO, and httpcore its host and steps at DEBUG. Set for the whole
 # process, Gundi API calls included: a level can't be set per client, and those lines add little the runner's
@@ -128,22 +136,32 @@ async def _get(http: httpx.AsyncClient, feed_url: str, timeout: httpx.Timeout,
     # Each except re-raises `from None`, and its message is built here, never from the httpx error's text,
     # which quotes the URL.
     try:
-        response = await http.get(feed_url, headers={"accept": "application/json"}, timeout=timeout,
-                                  follow_redirects=False)
-        # v1 (requests) followed redirects. Here only to https, checked before each hop is sent, as the URL is
-        # the credential and is only ever sent encrypted.
-        for _ in range(MAX_REDIRECTS):
-            if response.next_request is None:
-                break
-            if response.next_request.url.scheme != "https":
-                raise NavsatBadResponseError(
-                    "NAVSAT redirected the feed to an address that isn't https; it wasn't followed")
-            if check_redirect is not None:
-                await check_redirect(str(response.next_request.url))
-            response = await http.send(response.next_request)
-        else:
-            if response.next_request is not None:
-                raise NavsatBadResponseError("NAVSAT sent a response v2 couldn't read: too many redirects")
+        response = await http.send(
+            http.build_request("GET", feed_url, timeout=timeout, headers={
+                # Only what _read_capped unpacks: httpx would add br and zstd were their packages installed.
+                "accept": "application/json", "accept-encoding": "gzip, deflate"}),
+            stream=True, follow_redirects=False)
+        try:
+            # v1 (requests) followed redirects. Here only to https, checked before each hop is sent, as the URL is
+            # the credential and is only ever sent encrypted.
+            for _ in range(MAX_REDIRECTS):
+                if response.next_request is None:
+                    break
+                if response.next_request.url.scheme != "https":
+                    raise NavsatBadResponseError(
+                        "NAVSAT redirected the feed to an address that isn't https; it wasn't followed")
+                if check_redirect is not None:
+                    await check_redirect(str(response.next_request.url))
+                next_request = response.next_request
+                await response.aclose()
+                response = await http.send(next_request, stream=True, follow_redirects=False)
+            else:
+                if response.next_request is not None:
+                    raise NavsatBadResponseError("NAVSAT sent a response v2 couldn't read: too many redirects")
+            _check_status(response.status_code)
+            body = await _read_capped(response)
+        finally:
+            await response.aclose()
     except (httpx.ConnectError, httpx.ConnectTimeout):
         raise NavsatConnectionError("NAVSAT couldn't be reached", NavsatConnectionError.UNREACHABLE) from None
     except httpx.TimeoutException:
@@ -154,15 +172,9 @@ async def _get(http: httpx.AsyncClient, feed_url: str, timeout: httpx.Timeout,
     except (httpx.HTTPError, httpx.StreamError) as e:
         raise NavsatConnectionError(f"The connection to NAVSAT failed ({type(e).__name__})",
                                     NavsatConnectionError.FAILED) from None
-    status = response.status_code
-    if status in (401, 403, 404):
-        raise NavsatRefusedError(f"NAVSAT refused the feed URL (HTTP {status})", status)
-    if status == 429:
-        raise NavsatRateLimitedError("NAVSAT is limiting requests (HTTP 429)", status)
-    if status >= 500:
-        raise NavsatServerError(f"NAVSAT answered with a server error (HTTP {status})", status)
-    if not 200 <= status < 300:
-        raise NavsatRequestRejectedError(f"NAVSAT didn't accept the request (HTTP {status})", status)
+    # The body read whole, with only the header that says how to read it as text.
+    content_type = response.headers.get("content-type")
+    response = httpx.Response(200, headers={"content-type": content_type} if content_type else None, content=body)
     try:
         try:
             return response.json(parse_int=_bounded_int)
@@ -174,6 +186,73 @@ async def _get(http: httpx.AsyncClient, feed_url: str, timeout: httpx.Timeout,
     # json.JSONDecodeError, or a body nested too deep to read
     except (ValueError, RecursionError):
         raise NavsatBadResponseError("NAVSAT sent a response v2 couldn't read: it isn't JSON") from None
+
+
+def _check_status(status: int):
+    if status in (401, 403, 404):
+        raise NavsatRefusedError(f"NAVSAT refused the feed URL (HTTP {status})", status)
+    if status == 429:
+        raise NavsatRateLimitedError("NAVSAT is limiting requests (HTTP 429)", status)
+    if status >= 500:
+        raise NavsatServerError(f"NAVSAT answered with a server error (HTTP {status})", status)
+    if not 200 <= status < 300:
+        raise NavsatRequestRejectedError(f"NAVSAT didn't accept the request (HTTP {status})", status)
+
+
+async def _read_capped(response: httpx.Response) -> bytes:
+    """The body, unpacked, or NavsatBadResponseError once it's past MAX_FEED_BYTES: a declared size over it is
+    refused before reading, and the read stops at the first step past it, holding at most UNPACK_STEP_BYTES more."""
+    too_large = NavsatBadResponseError(
+        f"NAVSAT sent a response v2 couldn't read: it's too large (over {MAX_FEED_BYTES // (1024 * 1024)} MB)")
+    declared = response.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_FEED_BYTES:
+        raise too_large
+    # Unpacked as httpx would: each encoding it reads, the last applied first; one it doesn't is ignored.
+    encodings = [value.strip().lower() for value in response.headers.get("content-encoding", "").split(",")]
+    unpackers = [_Unpacker(encoding) for encoding in reversed(encodings) if encoding in ("gzip", "deflate")]
+    body = bytearray()
+
+    def add(pieces):
+        for piece in pieces:
+            body.extend(piece)
+            if len(body) > MAX_FEED_BYTES:
+                raise too_large
+
+    try:
+        async for chunk in response.aiter_raw():
+            pieces = [chunk]
+            for unpacker in unpackers:
+                pieces = unpacker.unpack(pieces)
+            add(pieces)
+    except zlib.error as e:
+        raise httpx.DecodingError(str(e)) from None  # as httpx raises it
+    return bytes(body)
+
+
+class _Unpacker:
+    """One gzip or deflate layer, unpacked UNPACK_STEP_BYTES at a time. Deflate is read with its zlib header, or
+    without when the first data doesn't have one, as httpx does."""
+
+    def __init__(self, encoding: str):
+        self.encoding = encoding
+        self.started = False
+        self.unpack_object = zlib.decompressobj(zlib.MAX_WBITS | 16 if encoding == "gzip" else zlib.MAX_WBITS)
+
+    def unpack(self, pieces):
+        for piece in pieces:
+            if not self.started and piece and self.encoding == "deflate":
+                self.started = True
+                try:
+                    yield self.unpack_object.decompress(piece, UNPACK_STEP_BYTES)
+                except zlib.error:
+                    self.unpack_object = zlib.decompressobj(-zlib.MAX_WBITS)
+                    yield self.unpack_object.decompress(piece, UNPACK_STEP_BYTES)
+            else:
+                self.started = self.started or bool(piece)
+                yield self.unpack_object.decompress(piece, UNPACK_STEP_BYTES)
+            # What a step left: all of it is unpacked here, so nothing is left for a flush at the end.
+            while self.unpack_object.unconsumed_tail:
+                yield self.unpack_object.decompress(self.unpack_object.unconsumed_tail, UNPACK_STEP_BYTES)
 
 
 def _bounded_int(text: str) -> Optional[int]:

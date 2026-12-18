@@ -214,6 +214,194 @@ async def test_a_utf8_feed_is_read_as_utf8_whatever_the_header_says(feed):
     assert result.vehicles[0].additional["lugar"] == SAMPLE["lugar"]
 
 
+# The body is read up to a size cap (Chris's review on #1): on Test Connection the URL comes from the request, and
+# the runner process is shared by every NAVSAT connection.
+
+TOO_LARGE = "NAVSAT sent a response v2 couldn't read: it's too large"
+
+
+@pytest.mark.asyncio
+async def test_a_feed_declaring_a_size_over_the_cap_is_a_bad_response(feed, mocker):
+    mocker.patch.object(client, "MAX_FEED_BYTES", 1000)
+    sent = []
+
+    async def body():
+        sent.append(1)
+        yield b"[" + b"0," * 1000 + b"0]"
+
+    feed.mock(return_value=httpx.Response(200, headers={"content-length": "2003"}, content=body()))
+    with pytest.raises(NavsatBadResponseError) as caught:
+        await client.fetch_feed(FEED_URL)
+    assert str(caught.value).startswith(TOO_LARGE)
+    assert sent == []  # refused on the declared size, before reading any of it
+    assert_carries_no_url(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_a_feed_streaming_past_the_cap_is_cut_off(feed, mocker):
+    mocker.patch.object(client, "MAX_FEED_BYTES", 1000)
+    sent = []
+
+    async def long_stream():  # 200 KB in 1,000 chunks: ends, so an uncapped read fails the test instead of hanging
+        yield b"["
+        for _ in range(1000):
+            sent.append(1)
+            yield b"0," * 100
+        yield b"0]"
+
+    feed.mock(return_value=httpx.Response(200, content=long_stream()))  # no Content-Length
+    with pytest.raises(NavsatBadResponseError) as caught:
+        await client.fetch_feed(FEED_URL)
+    assert str(caught.value).startswith(TOO_LARGE)
+    assert len(sent) < 10  # stopped soon after the cap, not read to the end
+
+
+@pytest.mark.asyncio
+async def test_a_compressed_feed_is_capped_by_its_size_unpacked(feed, mocker):
+    import gzip
+    mocker.patch.object(client, "MAX_FEED_BYTES", 1000)
+    packed = gzip.compress(b"[" + b"0," * 100_000 + b"0]")
+    assert len(packed) < 1000
+    feed.respond(200, content=packed, headers={"content-encoding": "gzip"})
+    with pytest.raises(NavsatBadResponseError) as caught:
+        await client.fetch_feed(FEED_URL)
+    assert str(caught.value).startswith(TOO_LARGE)
+
+
+@pytest.mark.asyncio
+async def test_a_feed_up_to_the_cap_is_read(feed, mocker):
+    import gzip
+    body = json.dumps([SAMPLE]).encode()
+    mocker.patch.object(client, "MAX_FEED_BYTES", len(body))
+    feed.respond(200, content=gzip.compress(body), headers={"content-encoding": "gzip",
+                                                           "content-type": "application/json"})
+    result = await client.fetch_feed(FEED_URL)
+    assert [vehicle.unit_id for vehicle in result.vehicles] == [SAMPLE["unitId"]]
+
+
+def gzipped_zeros(megabytes):
+    """A gzip body unpacking to that many MB, made a MB at a time."""
+    import zlib
+    packer = zlib.compressobj(wbits=zlib.MAX_WBITS | 16)
+    return b"".join(packer.compress(b"0" * 1024 * 1024) for _ in range(megabytes)) + packer.flush()
+
+
+@pytest.mark.asyncio
+async def test_a_compressed_feed_is_unpacked_in_bounded_steps(feed, mocker):
+    # httpx unpacks each network read whole: one 64 KB read can unpack to 64 MB. The read stops within a step of
+    # the cap however much one read unpacks to (/code-review on #1).
+    import tracemalloc
+    mocker.patch.object(client, "MAX_FEED_BYTES", 1000)
+    packed = gzipped_zeros(100)
+    assert len(packed) < 200_000
+
+    async def network():  # as reads arrive: a mocked response given bytes would unpack them all itself
+        for start in range(0, len(packed), 64 * 1024):
+            yield packed[start:start + 64 * 1024]
+
+    feed.mock(return_value=httpx.Response(200, headers={"content-encoding": "gzip"}, content=network()))
+    tracemalloc.start()
+    try:
+        with pytest.raises(NavsatBadResponseError) as caught:
+            await client.fetch_feed(FEED_URL)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert str(caught.value).startswith(TOO_LARGE)
+    assert peak < 5 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["gzip", "deflate (zlib)", "deflate (raw)", "deflate, gzip", "br", "identity"])
+async def test_a_feed_is_unpacked_as_its_content_encoding_says(feed, encoding):
+    import gzip
+    import zlib
+    body = json.dumps([SAMPLE]).encode()
+    raw = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    packed = {"gzip": gzip.compress(body), "deflate (zlib)": zlib.compress(body),
+              "deflate (raw)": raw.compress(body) + raw.flush(), "deflate, gzip": gzip.compress(zlib.compress(body)),  # deflate applied first
+              "br": body, "identity": body}[encoding]  # an encoding v2 doesn't read is ignored, as httpx does
+    feed.respond(200, content=packed, headers={"content-encoding": encoding.split(" (")[0]})
+    result = await client.fetch_feed(FEED_URL)
+    assert [vehicle.unit_id for vehicle in result.vehicles] == [SAMPLE["unitId"]]
+
+
+@pytest.mark.asyncio
+async def test_a_compressed_feed_over_one_unpacking_step_is_read_whole(feed):
+    import gzip
+    vehicles = [{**SAMPLE, "unitId": str(n)} for n in range(500)]
+    body = json.dumps(vehicles).encode()
+    assert len(body) > 3 * client.UNPACK_STEP_BYTES
+    packed = gzip.compress(body)
+
+    async def network():  # in one read, so one step can't unpack it all
+        yield packed
+
+    feed.mock(return_value=httpx.Response(200, headers={"content-encoding": "gzip"}, content=network()))
+    result = await client.fetch_feed(FEED_URL)
+    assert len(result.vehicles) == 500
+
+
+@pytest.mark.asyncio
+async def test_a_body_that_isnt_what_its_encoding_says_is_a_failed_connection(feed):
+    async def body():  # streamed: a mocked response given bytes would unpack them itself, and fail here
+        yield b"not gzip at all"
+
+    feed.mock(return_value=httpx.Response(200, headers={"content-encoding": "gzip"}, content=body()))
+    with pytest.raises(NavsatConnectionError) as caught:
+        await client.fetch_feed(FEED_URL)
+    assert caught.value.reason == NavsatConnectionError.FAILED
+    assert str(caught.value) == "The connection to NAVSAT failed (DecodingError)"
+
+
+@pytest.mark.asyncio
+async def test_only_encodings_v2_can_unpack_are_asked_for(feed, mocker):
+    mocker.patch("httpx._client.ACCEPT_ENCODING", "gzip, deflate, br, zstd")  # as with their packages installed
+    feed.respond(200, json=[SAMPLE])
+    await client.fetch_feed(FEED_URL)
+    assert feed.calls.last.request.headers["accept-encoding"] == "gzip, deflate"
+
+
+@pytest.mark.asyncio
+async def test_an_error_status_fails_without_reading_its_body(feed):
+    sent = []
+
+    async def page():
+        sent.append(1)
+        yield b"<html>down</html>"
+
+    feed.mock(return_value=httpx.Response(503, content=page()))
+    with pytest.raises(NavsatServerError):
+        await client.fetch_feed(FEED_URL)
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_each_redirect_is_closed_before_the_next_hop(feed):
+    closed = []
+
+    class Hop(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b""
+
+        async def aclose(self):
+            closed.append(1)
+
+    feed.side_effect = [httpx.Response(302, headers={"location": FEED_URL}, stream=Hop()),
+                        httpx.Response(302, headers={"location": FEED_URL}, stream=Hop()),
+                        httpx.Response(200, json=[SAMPLE])]
+    result = await client.fetch_feed(FEED_URL)
+    assert len(result.vehicles) == 1
+    assert len(closed) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_content_length_that_isnt_a_number_is_ignored(feed):
+    feed.respond(200, content=json.dumps([SAMPLE]).encode(), headers={"content-length": "lots"})
+    result = await client.fetch_feed(FEED_URL)
+    assert len(result.vehicles) == 1
+
+
 @pytest.mark.asyncio
 async def test_endless_redirects_are_a_bad_response(feed):
     feed.respond(302, headers={"location": FEED_URL})

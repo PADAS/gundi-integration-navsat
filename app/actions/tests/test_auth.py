@@ -1,4 +1,5 @@
 """Tests for the Authentication action (the portal's connection test) and the auth settings."""
+import asyncio
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -196,6 +197,30 @@ async def test_draft_auth_checks_each_redirect_before_following_it(mocker, draft
     assert result["valid_credentials"] is False and "private or reserved" in result["error"]
     assert_no_secret(result)
     assert not internal.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [OSError("Name or service not known"), asyncio.TimeoutError()])
+@pytest.mark.parametrize("hop", ["feed URL", "redirect"])
+async def test_a_host_that_cant_be_resolved_is_unreachable_not_an_invalid_url(mocker, draft_run, url_policy_on,
+                                                                              failure, hop):
+    # A DNS lookup that fails or times out says nothing about the URL: reported as NAVSAT unreachable, as when
+    # httpx's own lookup fails and as the pull does, not as invalid credentials (/code-review on #1).
+    hosts = {"ws.navsat.example": failure} if hop == "feed URL" else {"ws.navsat.example": "93.184.216.34",
+                                                                      "other.example": failure}
+
+    async def lookup(host):
+        if isinstance(hosts[host], BaseException):
+            raise hosts[host]
+        return [hosts[host]]
+    mocker.patch("app.services.url_policy._resolve_addresses", AsyncMock(side_effect=lookup))
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(FEED_URL).respond(302, headers={"location": "https://other.example/ws/feed/ACCOUNT0/K3Y0"})
+        other = mock.route(host="other.example").respond(200, json=[VEHICLE])
+        with pytest.raises(IntegrationConnectionError) as caught:
+            await auth()
+    assert caught.value.message == "NAVSAT couldn't be reached"
+    assert not other.called
 
 
 @pytest.mark.asyncio

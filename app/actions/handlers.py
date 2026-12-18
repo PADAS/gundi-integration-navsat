@@ -267,10 +267,11 @@ def _as_integration_error(error: NavsatError) -> IntegrationError:
 
 
 def _url_policy_applies() -> bool:
-    """Whether Test Connection checks the feed URL against the runner's outbound URL policy: when
-    EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES is on in the deployment, for every connection. On an unsaved one the
-    URL comes from the request; on a saved one it can too, as the runner merges the request's config_overrides into
-    the saved Authentication settings."""
+    """Whether the feed URL is checked against the runner's outbound URL policy, on Test Connection and on the
+    pull: when EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES is on in the deployment, for every connection. On Test
+    Connection the URL can come from the request, on a saved connection too, as the runner merges the request's
+    config_overrides into the saved Authentication settings; the pull's is the saved one, which whoever edits the
+    connection sets."""
     return bool(settings.EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES)
 
 
@@ -279,9 +280,18 @@ async def _check_feed_url(url: str):
 
     The runner checks only a draft's base_url, but NAVSAT reads the feed URL in the Authentication settings, which
     a Test Connection request can set, on a saved connection as on a draft. Raises ValueError, with text that names
-    only the host and resolved address (never the path, which holds the credentials), when refused.
+    only the host and resolved address (never the path, which holds the credentials), when refused. A host whose
+    lookup fails or times out says nothing about the URL: that raises NavsatConnectionError (unreachable), as
+    httpx's own failed lookup does.
     """
-    await validate_outbound_url(url, allowlist=settings.EPHEMERAL_BASE_URL_ALLOWLIST, what="NAVSAT feed URL")
+    try:
+        await validate_outbound_url(url, allowlist=settings.EPHEMERAL_BASE_URL_ALLOWLIST, what="NAVSAT feed URL")
+    except ValueError as e:
+        # The policy raises ValueError for all its refusals; these two are its failed lookups. A test fails if the
+        # template rewords them.
+        if str(e).startswith(("Timed out resolving", "Cannot resolve")):
+            raise NavsatConnectionError("NAVSAT couldn't be reached", NavsatConnectionError.UNREACHABLE) from None
+        raise
 
 
 @action_title("Authentication")
@@ -291,16 +301,13 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
         feed_url = _feed_url(action_config)
     except IntegrationConfigurationError as e:
         return {"valid_credentials": False, "error": e.message}
-    check_redirect = None
-    if _url_policy_applies():
-        try:
-            await _check_feed_url(feed_url)
-        except ValueError as e:
-            return {"valid_credentials": False, "error": str(e)}
-        check_redirect = _check_feed_url  # each hop too, before it's sent
+    check = _check_feed_url if _url_policy_applies() else None
     try:
-        feed = await _within_fetch_time(client.fetch_feed(feed_url, check_redirect=check_redirect))
-    except ValueError as e:  # a redirect the policy refused
+        if check is not None:
+            await check(feed_url)
+        # Each redirect too, before it's sent.
+        feed = await _within_fetch_time(client.fetch_feed(feed_url, check_redirect=check))
+    except ValueError as e:  # the policy refused the URL or a redirect
         return {"valid_credentials": False, "error": str(e)}
     except NavsatRefusedError as e:
         return {"valid_credentials": False, "error": f"{e}: {CHECK_FEED_URL}"}
@@ -357,8 +364,8 @@ async def _within_fetch_time(fetch: Awaitable[Feed]) -> Feed:
     try:
         return await asyncio.wait_for(fetch, FETCH_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
-        # Only the cut-off: the client turns httpx's timeouts into NavsatConnectionError, and the draft URL policy
-        # its DNS timeout into ValueError.
+        # Only the cut-off: the client turns httpx's timeouts into NavsatConnectionError, and the URL policy its DNS
+        # timeout into ValueError (NavsatConnectionError on the pull).
         raise NavsatConnectionError("NAVSAT didn't answer in time", NavsatConnectionError.TIMED_OUT) from None
 
 
@@ -366,12 +373,25 @@ async def _fetch_feed(feed_url: str) -> Feed:
     return await _within_fetch_time(_fetch_feed_with_retries(feed_url))
 
 
+async def _check_pulled_feed_url(url: str):
+    """The outbound URL policy on the pull, for the saved feed URL and each redirect: whoever edits the connection
+    sets the URL, as on Test Connection. A host that can't be resolved is NAVSAT unreachable (_check_feed_url),
+    retried; any other refusal is the URL's fault, and the next run would be refused the same way."""
+    try:
+        await _check_feed_url(url)
+    except ValueError as e:
+        raise IntegrationConfigurationError(f"{e} {CHECK_FEED_URL[:1].upper()}{CHECK_FEED_URL[1:]}") from None
+
+
 async def _fetch_feed_with_retries(feed_url: str) -> Feed:
+    check = _check_pulled_feed_url if _url_policy_applies() else None
     async with httpx.AsyncClient(timeout=client.DEFAULT_TIMEOUT) as http:
         async for attempt in stamina.retry_context(on=_is_retryable, attempts=RETRY_ATTEMPTS,
                                                    timeout=RETRY_BUDGET_SECONDS, **RETRY_WAIT):
             with attempt:
-                return await client.fetch_feed(feed_url, http=http)
+                if check is not None:
+                    await check(feed_url)
+                return await client.fetch_feed(feed_url, http=http, check_redirect=check)
 
 
 def _ms(moment: datetime) -> int:
