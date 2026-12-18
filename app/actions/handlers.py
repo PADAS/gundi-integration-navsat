@@ -773,8 +773,10 @@ class _ObservationsPuller:
         if skipped:
             await self._warn_once_a_day(
                 SKIPPED_VEHICLES,
+                # Not "the rest were sent": this is reported also when the send failed, and unchanged positions
+                # aren't sent at all.
                 f"NAVSAT listed {_plural(sum(skipped.values()), 'vehicle')} whose position v2 couldn't use; they "
-                "were skipped and the rest were sent",
+                "were skipped",
                 by_reason=skipped, unit_ids=self.skipped_sample,
                 reported=f"at most once every {REPORT_EVERY_SECONDS // 3600} h")
         if self.rejected or self.held:

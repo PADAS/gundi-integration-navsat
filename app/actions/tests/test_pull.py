@@ -1175,8 +1175,8 @@ async def test_a_run_adds_at_most_two_warning_rows_and_repeats_none_within_a_day
     sent.side_effect = refuse_one
     result = await pull(integration)
     assert len(titles(warnings)) == 2
-    assert titles(warnings)[0] == ("NAVSAT listed 10 vehicles whose position v2 couldn't use; they were skipped "
-                                   "and the rest were sent")
+    # Not "and the rest were sent": also reported when the send failed, and unchanged positions aren't sent.
+    assert titles(warnings)[0] == "NAVSAT listed 10 vehicles whose position v2 couldn't use; they were skipped"
     data = warnings.call_args_list[0].kwargs["data"]
     assert data["by_reason"] == {"bad_position": 4, "no_unit_id": 2, "not_an_object": 1, "zero_position": 3}
     assert data["unit_ids"] == {"bad_position": ["b0", "b1", "b2", "b3"], "zero_position": ["z0", "z1", "z2"]}
