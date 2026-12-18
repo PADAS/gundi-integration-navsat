@@ -6,6 +6,7 @@ it. Every httpx error is re-raised as one of this module's errors `from None`, w
 URL: the error, its traceback and the runner's failure event (which reads `request_url` off an httpx error)
 then have nothing to quote. These errors carry no `request` or `response` either.
 """
+import json
 import logging
 import math
 from datetime import datetime, timezone
@@ -163,8 +164,14 @@ async def _get(http: httpx.AsyncClient, feed_url: str, timeout: httpx.Timeout,
     if not 200 <= status < 300:
         raise NavsatRequestRejectedError(f"NAVSAT didn't accept the request (HTTP {status})", status)
     try:
-        return response.json(parse_int=_bounded_int)
-    # json.JSONDecodeError, UnicodeDecodeError for bytes that aren't text, or a body nested too deep to read
+        try:
+            return response.json(parse_int=_bounded_int)
+        except UnicodeDecodeError:
+            # httpx's json() reads the bytes as UTF-8 (or UTF-16/32) whatever the header says. A feed that isn't is
+            # read as text in the charset it declares, as v1's requests did; with none declared, as UTF-8 with each
+            # byte that isn't replaced, so it spoils only its own character.
+            return json.loads(response.text, parse_int=_bounded_int)
+    # json.JSONDecodeError, or a body nested too deep to read
     except (ValueError, RecursionError):
         raise NavsatBadResponseError("NAVSAT sent a response v2 couldn't read: it isn't JSON") from None
 

@@ -3,6 +3,7 @@
 Cases follow cdip-integrations/navsat/navsat_v2_migration.feature. The vehicle is the sample in the v1 code
 (cdip-integrations/navsat/navsat_main.py); the bad entries are the ones that crashed v1.
 """
+import json
 import logging
 import traceback
 from datetime import datetime, timezone
@@ -172,6 +173,8 @@ async def test_a_url_httpx_cant_send_to_is_an_invalid_url(url):
 @pytest.mark.parametrize("response, message", [
     (httpx.Response(200, text="<html>Mantenimiento</html>"), "it isn't JSON"),
     (httpx.Response(200, content=b"\xff\xfe\xfa"), "it isn't JSON"),
+    (httpx.Response(200, content=b'[{"a": "\xe9"}]', headers={"content-type": "application/json; charset=utf-16"}),
+     "it isn't JSON"),
     (httpx.Response(200, json={"error": "token"}), "expected a list of vehicles, got a JSON dict"),
     (httpx.Response(200, json="todos"), "expected a list of vehicles, got a JSON str"),
 ])
@@ -181,6 +184,34 @@ async def test_a_body_that_isnt_a_vehicle_list_is_a_bad_response(feed, response,
         await client.fetch_feed(FEED_URL)
     assert str(caught.value) == f"NAVSAT sent a response v2 couldn't read: {message}"
     assert_carries_no_url(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("charset", ["ISO-8859-1", "latin-1", "windows-1252"])
+async def test_a_feed_in_the_charset_it_declares_is_read(feed, charset):
+    # httpx's json() reads the raw bytes as UTF-8 whatever the header says; v1's requests used the header's charset.
+    body = json.dumps([SAMPLE], ensure_ascii=False).encode("latin-1")
+    feed.respond(200, content=body, headers={"content-type": f"application/json; charset={charset}"})
+    result = await client.fetch_feed(FEED_URL)
+    assert [vehicle.additional["lugar"] for vehicle in result.vehicles] == [SAMPLE["lugar"]]
+
+
+@pytest.mark.asyncio
+async def test_a_feed_that_isnt_utf8_and_declares_no_charset_is_still_read(feed):
+    # A byte that isn't UTF-8 spoils only its own character, not every pull.
+    body = json.dumps([SAMPLE], ensure_ascii=False).encode("latin-1")
+    feed.respond(200, content=body, headers={"content-type": "application/json"})
+    result = await client.fetch_feed(FEED_URL)
+    assert [vehicle.unit_id for vehicle in result.vehicles] == [SAMPLE["unitId"]]
+    assert result.vehicles[0].additional["lugar"] == SAMPLE["lugar"].replace("é", "\ufffd")
+
+
+@pytest.mark.asyncio
+async def test_a_utf8_feed_is_read_as_utf8_whatever_the_header_says(feed):
+    feed.respond(200, content=json.dumps([SAMPLE], ensure_ascii=False).encode("utf-8"),
+                 headers={"content-type": "application/json; charset=ISO-8859-1"})
+    result = await client.fetch_feed(FEED_URL)
+    assert result.vehicles[0].additional["lugar"] == SAMPLE["lugar"]
 
 
 @pytest.mark.asyncio
