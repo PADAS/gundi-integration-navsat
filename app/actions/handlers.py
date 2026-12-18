@@ -903,7 +903,7 @@ async def action_pull_observations(integration: Integration, action_config: Pull
                                "tries again.") from None
     if not locked:
         logger.info("A previous pull for integration %s is still running; skipping this run.", integration_id)
-        return {"skipped": "A previous pull for this integration is still running."}
+        return {"run_skipped": "A previous pull for this integration is still running."}
     try:
         return await _pull_observations(integration_id, feed_url, action_config, locked_at)
     finally:

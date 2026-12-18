@@ -1425,7 +1425,8 @@ async def test_a_pull_doesnt_check_the_feed_url_with_the_policy_off(mocker, navs
 async def test_a_run_doesnt_start_while_the_last_one_is_going(navsat, state, sent, warnings, integration):
     state.values[state.lock(integration)] = 1
     result = await pull(integration)
-    assert result == {"skipped": "A previous pull for this integration is still running."}
+    # Not under "skipped", which in a run's result counts the vehicles skipped, by reason (Chris's review on #1).
+    assert result == {"run_skipped": "A previous pull for this integration is still running."}
     assert navsat.requests == 0
     assert state.values[state.lock(integration)] == 1  # not released: it isn't this run's
 
