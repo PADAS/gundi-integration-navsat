@@ -9,7 +9,7 @@ import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -25,6 +25,7 @@ from app.services.errors import (
     IntegrationBadResponseError,
     IntegrationConfigurationError,
     IntegrationConnectionError,
+    IntegrationError,
 )
 
 FEED_URL = "https://ws.navsat.example/ws/feed/ACCOUNT0/K3Y0/12345/0/todos"
@@ -547,9 +548,10 @@ async def test_when_gundi_refuses_everything_nothing_is_counted_and_the_run_fail
     with pytest.raises(GundiAPIError) as raised:
         await pull(integration)
     assert raised.value.status_code == 400 and "P2" not in formatted(raised.value)
-    for unit_id in "123":  # nothing counted or skipped
-        assert state.vehicle(integration, unit_id) in (None, {"refused": {"at": ANY, "runs": 0}})
-    for _ in range(3):  # the same positions refused again: kept, never counted
+    for n, unit_id in enumerate("123", start=1):  # only the refused position's time: not counted, sent or paused
+        at_ms = int((NOW - timedelta(minutes=n)).timestamp() * 1000)
+        assert state.vehicle(integration, unit_id) in (None, {"refused": {"at": at_ms, "runs": 0}})
+    for _ in range(3):  # the same positions refused again: kept quietly, never counted
         result = await pull(integration)
         assert result["held_for_next_run"] in (3, 0) and result["rejected_by_gundi"] == 0
     assert all("last_sent_ms" not in (state.vehicle(integration, unit_id) or {}) for unit_id in "123")
@@ -887,6 +889,24 @@ async def test_a_total_refusal_while_the_fleet_is_parked_fails_once_a_vehicle_mo
         await pull(integration)
 
 
+@pytest.mark.asyncio
+async def test_a_new_vehicle_refused_while_the_fleet_is_parked_fails_one_run_not_every_run(navsat, state, sent,
+                                                                                           warnings, integration):
+    # At night only a new vehicle, never accepted, has a position, and Gundi refuses it: the first run can't tell
+    # that from Gundi refusing everything and fails; the runs after it keep it quietly (/code-review on #1).
+    navsat.vehicles = [vehicle("1"), vehicle("2")]
+    await pull(integration)
+    sent.side_effect = refusing("3")
+    navsat.vehicles = [vehicle("1"), vehicle("2"), vehicle("3", at=NOW - timedelta(minutes=1))]
+    with pytest.raises(GundiAPIError):
+        await pull(integration)
+    for _ in range(11):
+        result = await pull(integration)
+        assert result["held_for_next_run"] == 1 and result["rejected_by_gundi"] == 0
+    assert state.vehicle(integration, "3") == {
+        "refused": {"at": int((NOW - timedelta(minutes=1)).timestamp() * 1000), "runs": 0}}
+
+
 # A vehicle's refusals count across its positions (trackers refresh their time even when parked), until Gundi
 # accepts one (Chris's review on #1).
 
@@ -933,6 +953,42 @@ async def test_a_paused_vehicle_is_tried_again_after_the_pause_and_cleared_when_
     navsat.vehicles = [vehicle("2", at=later - timedelta(minutes=1))]
     await pull(integration)
     assert state.vehicle(integration, "2") == {"last_sent_ms": int((later - timedelta(minutes=1)).timestamp() * 1000)}
+
+
+@pytest.mark.asyncio
+async def test_a_run_in_which_gundi_accepts_nothing_pauses_nothing(navsat, state, sent, warnings, integration):
+    # Its pause over, a vehicle paused before is refused again, alone, with nothing else sent: no new evidence it's
+    # the vehicle's fault, so it isn't paused again or its position marked as sent (Chris's review on #1).
+    old_ms = int((NOW - timedelta(hours=2)).timestamp() * 1000)
+    paused = {"last_sent_ms": old_ms, "refused": {"at": old_ms, "runs": 3, "paused_until_ms": old_ms + 1}}
+    state.put_vehicle(integration, "X", paused)
+    new = NOW - timedelta(minutes=1)
+    navsat.vehicles = [vehicle("X", at=new)]
+    sent.side_effect = gundi_error(400)
+    result = await pull(integration)
+    assert result["rejected_by_gundi"] == 0 and result["held_for_next_run"] == 1
+    assert state.vehicle(integration, "X") == {"last_sent_ms": old_ms,
+                                               "refused": {"at": int(new.timestamp() * 1000), "runs": 3}}
+    sent.reset_mock()
+    await pull(integration)
+    assert sources(sent) == ["X"]  # tried again next run
+
+
+@pytest.mark.asyncio
+async def test_a_run_failing_as_gundi_refusing_everything_saves_only_the_refused_times(navsat, state, sent, warnings,
+                                                                                     integration):
+    # Not counted, paused or marked sent (Chris's review on #1); the time only, so the same position refused
+    # again next run is known (/code-review on #1).
+    state.put_vehicle(integration, "2", {"last_sent_ms": 1, "refused": {"at": 1, "runs": 1}})
+    navsat.vehicles = [vehicle("1"), vehicle("2", at=NOW - timedelta(minutes=3))]
+    sent.side_effect = gundi_error(422)
+    with pytest.raises(GundiAPIError):
+        await pull(integration)
+    ms = lambda moment: int(moment.timestamp() * 1000)  # noqa: E731
+    assert state.vehicle(integration, "1") == {"refused": {"at": ms(NOW - timedelta(minutes=2)), "runs": 0}}
+    assert state.vehicle(integration, "2") == {"last_sent_ms": 1,
+                                               "refused": {"at": ms(NOW - timedelta(minutes=3)), "runs": 1}}
+    assert any(title.startswith("Gundi refused") for title in titles(warnings))
 
 
 @pytest.mark.asyncio
@@ -1189,6 +1245,30 @@ async def test_a_hanging_lock_release_doesnt_hold_the_run(navsat, state, sent, w
     navsat.vehicles = [vehicle("1")]
     result = await asyncio.wait_for(pull(integration), 1)
     assert result["observations_sent"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["hang", "error"])
+async def test_a_redis_failure_taking_the_lock_fails_the_run_quickly_and_clearly(navsat, state, sent, warnings,
+                                                                                integration, mocker, failure):
+    # The lock is the one Redis call the run can't do without: it ends the run with a clear error, in seconds,
+    # rather than at the runner's limit as a timeout or with Redis's own error (Chris's review on #1).
+    import asyncio
+    mocker.patch.object(handlers, "RUN_LOCK_TIMEOUT_SECONDS", 0.05)
+
+    async def take(*args, **kwargs):
+        if failure == "hang":
+            await asyncio.sleep(5)
+        raise ConnectionError("redis down")
+
+    state.set_if_absent = take
+    deleted = mocker.patch.object(state, "delete_state", AsyncMock())
+    navsat.vehicles = [vehicle("1")]
+    with pytest.raises(IntegrationError) as raised:
+        await asyncio.wait_for(pull(integration), 1)
+    assert "run lock" in raised.value.message and "Redis" in raised.value.message
+    assert navsat.requests == 0 and sent.call_count == 0
+    assert not deleted.called  # never taken, so never released: it may be another run's
 
 
 @pytest.mark.asyncio

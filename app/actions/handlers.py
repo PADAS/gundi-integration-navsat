@@ -95,6 +95,10 @@ FINISH_TIMEOUT_SECONDS = 60
 # The lock outlives the runner's limit, after which the runner cancels the run, so a live run's lock never
 # expires and a run never releases a lock a later run has taken.
 RUN_LOCK_TTL_MARGIN_SECONDS = 60
+# Taking the lock, which the run can't do without: past this (the Redis client has no socket timeout), or if Redis
+# fails, the run ends with an error in seconds rather than at the runner's limit. A lock set by a call cut off here
+# holds until it expires, and the next runs skip.
+RUN_LOCK_TIMEOUT_SECONDS = 20
 # Time left for releasing the lock: the Redis retries of the delete wait about 30 s in all, and the delete is cut
 # off here (the Redis client has no socket timeout), so one started in time never lands after the lock expired.
 RUN_LOCK_RELEASE_SECONDS = 45
@@ -661,11 +665,14 @@ class _ObservationsPuller:
         while accepting others are counted in its state, across its positions (trackers refresh their time even when
         parked), and it's paused for REFUSED_VEHICLE_PAUSE_SECONDS once the count reaches
         LONE_REFUSAL_RUNS_BEFORE_SKIP. An accepted position clears the count.
-        A run in which Gundi accepts nothing counts for none:
+        A run in which Gundi accepts nothing counts for none, pauses no vehicle and marks no position as sent; only
+        each refused position's time is saved, so it's known if refused again:
         - if Gundi refused a vehicle it hadn't refused before, perhaps it refuses everything: the run fails;
         - if it refused only vehicles it had refused on their own before, or positions it had refused before (a
           parked vehicle's, sent again), nothing new is learnt: they're kept quietly, so one bad vehicle can't fail
-          every run (at night, say, when it's the only one with a new position).
+          every run (at night, say, when it's the only one with a new position). A vehicle never accepted can:
+          until a run in which Gundi accepts others counts its refusal, each new position it reports while nothing
+          else is accepted is a new refusal, and fails the run.
         So should Gundi refuse everything while every vehicle is parked, runs stay quiet (with the daily warning)
         until a vehicle moves: its new position is a new refusal, and the run fails.
         """
@@ -684,7 +691,8 @@ class _ObservationsPuller:
         for vehicle in known:
             refusal = _refusal(self.saved.get(vehicle.unit_id), self.now_ms)
             refused = {"at": _ms(vehicle.recorded_at), "runs": (refusal.runs if refusal else 0) + bool(self.accepted)}
-            if refused["runs"] >= LONE_REFUSAL_RUNS_BEFORE_SKIP:
+            # Paused only on new evidence: a run in which Gundi accepted other positions.
+            if self.accepted and refused["runs"] >= LONE_REFUSAL_RUNS_BEFORE_SKIP:
                 paused_until_ms = self.now_ms + REFUSED_VEHICLE_PAUSE_SECONDS * 1000
                 skip.append((vehicle, {**refused, "paused_until_ms": paused_until_ms}))
             else:
@@ -863,9 +871,17 @@ async def action_pull_observations(integration: Integration, action_config: Pull
     integration_id = str(integration.id)
     # No ephemeral branch: the runner refuses to run a pull action ephemerally (action_runner.py).
     locked_at = _clock()
-    if not await state_manager.set_if_absent(
+    try:
+        locked = await asyncio.wait_for(state_manager.set_if_absent(
             integration_id, PULL_OBSERVATIONS_ACTION_ID, source_id=RUN_LOCK_SOURCE_ID,
-            ttl_seconds=settings.MAX_ACTION_EXECUTION_TIME + RUN_LOCK_TTL_MARGIN_SECONDS):
+            ttl_seconds=settings.MAX_ACTION_EXECUTION_TIME + RUN_LOCK_TTL_MARGIN_SECONDS), RUN_LOCK_TIMEOUT_SECONDS)
+    except Exception as e:
+        # Nothing to release: the lock wasn't taken by this run, and may be another's.
+        reason = (f"Redis didn't answer in {RUN_LOCK_TIMEOUT_SECONDS} s" if isinstance(e, asyncio.TimeoutError)
+                  else f"Redis failed ({type(e).__name__})")
+        raise IntegrationError(f"Could not take the pull's run lock: {reason}. Nothing was pulled; the next run "
+                               "tries again.") from None
+    if not locked:
         logger.info("A previous pull for integration %s is still running; skipping this run.", integration_id)
         return {"skipped": "A previous pull for this integration is still running."}
     try:
