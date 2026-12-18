@@ -701,7 +701,8 @@ def test_the_time_kept_to_finish_covers_all_the_handler_does_after_the_hard_stop
     mocker.patch.object(handlers.settings, "MAX_ACTION_EXECUTION_TIME", 540)
     _, hard_stop = handlers._deadlines(0.0)
     after = (handlers.SAVE_TIMEOUT_SECONDS + handlers.FINISH_TIMEOUT_SECONDS  # the run's own saves and finish
-             + handlers.RUN_LOCK_RELEASE_SECONDS + handlers.ACTION_COMPLETE_ALLOWANCE_SECONDS)  # lock, completion
+             + handlers.RUN_LOCK_RELEASE_SECONDS + handlers.ACTION_COMPLETE_ALLOWANCE_SECONDS  # lock, completion
+             + 3 * handlers.UNWIND_SECONDS)  # cancelled calls unwinding: the send, the saves, the finish's saves
     assert handlers.ACTION_START_ALLOWANCE_SECONDS + hard_stop + after <= 540
 
 
@@ -772,6 +773,8 @@ async def test_the_finish_as_a_whole_is_bounded(navsat, state, sent, warnings, i
     sent.side_effect = refusing("1")
     result = await asyncio.wait_for(pull(integration), 1)  # about 0.1 s, not 5 or more
     assert result["observations_sent"] == 1
+    # Counted before the save that hung: held for next run, not left for want of sending time.
+    assert result["held_for_next_run"] == 1 and result["left_for_next_run"] == 0
 
 
 @pytest.mark.asyncio
@@ -935,6 +938,114 @@ async def test_a_redis_call_is_made_only_once_it_has_a_slot(integration):
     results = await puller._redis([call(n) for n in range(3)], 0.05)
     assert made == [0]
     assert all(isinstance(result, asyncio.TimeoutError) for result in results)
+
+
+def slow_to_unwind(cleaned_up):
+    """A call that, cancelled, takes a moment to clean up (closing its connection, say)."""
+    import asyncio
+
+    async def call(**kwargs):
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.02)
+            cleaned_up.append(True)
+            raise
+    return call
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["timeout", "cancellation"])
+async def test_cancelled_redis_calls_have_unwound_before_moving_on(integration, ended_by):
+    # Before the run moves on (to releasing its lock, say), no cancelled call is still cleaning up.
+    import asyncio
+    puller = handlers._ObservationsPuller(str(integration.id), PullObservationsConfig(), send_by=0, hard_stop=0)
+    cleaned_up = []
+    call = slow_to_unwind(cleaned_up)
+    redis = puller._redis([lambda: call(), lambda: call()], 0.01 if ended_by == "timeout" else 60)
+    if ended_by == "timeout":
+        await redis
+    else:
+        task = asyncio.ensure_future(redis)
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cleaned_up == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_calls_failure_is_retrieved_not_left_for_the_garbage_collector(integration):
+    import asyncio
+    import gc
+    puller = handlers._ObservationsPuller(str(integration.id), PullObservationsConfig(), send_by=0, hard_stop=0)
+    reported = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda loop, context: reported.append(context.get("message")))
+
+    async def fails_while_unwinding():
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            raise ConnectionError("connection lost while closing")
+
+    try:
+        await puller._redis([lambda: fails_while_unwinding()], 0.01)
+        await asyncio.sleep(0.05)  # a call left unwinding has failed by now
+        gc.collect()
+    finally:
+        loop.set_exception_handler(None)
+    assert reported == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["unwinding past the wait", "a second cancel during the wait"])
+async def test_a_call_still_unwinding_has_its_failure_retrieved_when_it_ends(mocker, ended_by):
+    # Past UNWIND_SECONDS (or cancelled again while waiting), the run moves on; the call's late failure must still
+    # be retrieved, not logged as never retrieved.
+    import asyncio
+    import gc
+    mocker.patch.object(handlers, "UNWIND_SECONDS", 0.01)
+    reported = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda loop, context: reported.append(context.get("message")))
+
+    async def slow_then_fails():
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            raise ConnectionError("connection lost while closing")
+
+    try:
+        task = asyncio.ensure_future(slow_then_fails())
+        await asyncio.sleep(0)
+        unwind = asyncio.ensure_future(handlers._unwind([task]))
+        if ended_by == "a second cancel during the wait":
+            await asyncio.sleep(0)
+            unwind.cancel()
+        await asyncio.gather(unwind, return_exceptions=True)
+        del task, unwind
+        await asyncio.sleep(0.1)  # the call has failed by now
+        gc.collect()
+    finally:
+        loop.set_exception_handler(None)
+    assert reported == []
+
+
+@pytest.mark.asyncio
+async def test_a_send_cancelled_with_the_run_has_unwound_before_the_run_ends(state, sent, warnings, integration,
+                                                                              mocker):
+    import asyncio
+    mocker.patch.object(handlers, "_now", return_value=NOW.timestamp())
+    cleaned_up = []
+    sent.side_effect = slow_to_unwind(cleaned_up)
+    feed = client.Feed([client.parse_vehicle(vehicle("1"))], [])
+    puller = handlers._ObservationsPuller(str(integration.id), PullObservationsConfig(), send_by=handlers._clock() + 60,
+                                          hard_stop=handlers._clock() + 60)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(puller.run(feed), 0.05)
+    assert cleaned_up == [True]
 
 
 @pytest.mark.asyncio

@@ -101,8 +101,12 @@ RUN_LOCK_RELEASE_SECONDS = 45
 # The activity logger's completion event is published inside the runner's limit too (its first attempt; its
 # retries, in the template, can't be bounded from here).
 ACTION_COMPLETE_ALLOWANCE_SECONDS = 20
+# A cancelled call (a send, a Redis call) is waited for this long to finish unwinding (closing its connection, say)
+# before the run moves on. After the hard stop that happens up to three times: the send cut off, the saves after an
+# accepted send, and the finish's saves.
+UNWIND_SECONDS = 5
 END_OF_RUN_SECONDS = (SAVE_TIMEOUT_SECONDS + FINISH_TIMEOUT_SECONDS + RUN_LOCK_RELEASE_SECONDS
-                      + ACTION_COMPLETE_ALLOWANCE_SECONDS)
+                      + ACTION_COMPLETE_ALLOWANCE_SECONDS + 3 * UNWIND_SECONDS)
 
 # Gundi statuses that reject the observations sent rather than the integration. A rejected request is split
 # in halves and sent again, so only the observations Gundi refuses are rejected. A position Gundi refuses on
@@ -305,6 +309,36 @@ def _is_retryable(error: Exception) -> bool:
     if _is_bad_url(error):
         return False  # it would fail the same way every time
     return isinstance(error, (NavsatConnectionError, NavsatServerError))
+
+
+def _retrieve(task: asyncio.Future):
+    """Read a finished task's outcome, so a failure isn't logged later as never retrieved."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def _unwind(tasks) -> None:
+    """Cancel the tasks not done, and wait (at most UNWIND_SECONDS) for them to finish unwinding, so none is
+    normally still running after the caller moves on (to releasing the run lock, say). Each task's outcome is
+    retrieved: now if it has finished, otherwise when it does. One still unwinding past the wait (or when this run is
+    cancelled again meanwhile) is left to finish on its own, and logged."""
+    pending = [task for task in tasks if not task.done()]
+    for task in pending:
+        task.cancel()
+    try:
+        if pending:
+            await asyncio.wait(pending, timeout=UNWIND_SECONDS)
+    finally:
+        late = 0
+        for task in tasks:
+            if task.done():
+                _retrieve(task)
+            else:
+                task.add_done_callback(_retrieve)
+                late += 1
+        if late:
+            logger.warning("%s cancelled still unwinding after %s s; left to finish on its own.",
+                           _plural(late, "call"), UNWIND_SECONDS)
 
 
 async def _within_fetch_time(fetch: Awaitable[Feed]) -> Feed:
@@ -577,10 +611,8 @@ class _ObservationsPuller:
         try:
             done, _ = await asyncio.wait({send}, timeout=max(self.hard_stop - _clock(), 0))
         finally:
-            if not send.done():
-                send.cancel()
+            await _unwind([send])  # cut off, or this run cancelled: the send unwinds (within UNWIND_SECONDS)
         if not done:
-            await asyncio.gather(send, return_exceptions=True)  # let the cancelled send unwind
             raise _SendTimeUp()
         send.result()  # the send's own outcome: returns, or raises its error
 
@@ -628,8 +660,9 @@ class _ObservationsPuller:
     async def _finish(self):
         """Settle the refusals, then report, all within FINISH_TIMEOUT_SECONDS: past it, the rest is logged and
         left, so a slow Redis or publisher can't take the run past the runner's limit. Each step is cut off at the
-        shared deadline (a step cancelled unwinds at once: nothing in either awaits while unwinding). Never raises,
-        so an error the run is ending with isn't replaced."""
+        shared deadline; a step cancelled while saving then waits up to UNWIND_SECONDS for its cancelled Redis calls
+        to unwind (counted in END_OF_RUN_SECONDS). Never raises, so an error the run is ending with isn't
+        replaced."""
         finish_by = _clock() + FINISH_TIMEOUT_SECONDS
         for step, what in ((self._settle_refusals, "saving refusals"), (self._report, "publishing warnings")):
             left = finish_by - _clock()
@@ -681,9 +714,9 @@ class _ObservationsPuller:
     async def _redis(self, calls, timeout: float) -> list:
         """Make Redis calls (each a function returning the call's coroutine), STATE_CONCURRENCY at a time, for at most
         timeout seconds: each call's result, or its exception (asyncio.TimeoutError for one not done in time, or
-        cancelled). A call not done is cancelled, also when this run is: a save left running could land after a
-        later run's, and undo it. A call is made only once it has a slot, so one never made leaves no coroutine
-        behind (Python would log it as never awaited)."""
+        cancelled). A call not done is cancelled and waited for to unwind, also when this run is: a save left
+        running could land after a later run's, and undo it. A call is made only once it has a slot, so one never
+        made leaves no coroutine behind (Python would log it as never awaited)."""
         async def bounded(call):
             async with self.redis_slots:
                 return await call()
@@ -694,9 +727,7 @@ class _ObservationsPuller:
         try:
             done, _ = await asyncio.wait(tasks, timeout=timeout)
         finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
+            await _unwind(tasks)
         return [(task.exception() or task.result()) if task in done and not task.cancelled()
                 else asyncio.TimeoutError("not done in time") for task in tasks]
 
