@@ -22,7 +22,7 @@ from gundi_core.schemas.v2 import Integration
 
 from app import settings
 from app.services.action_scheduler import crontab_schedule
-from app.services.activity_logger import activity_logger, ephemeral_run, log_action_activity
+from app.services.activity_logger import activity_logger, log_action_activity
 from app.services.errors import (
     IntegrationAuthError,
     IntegrationBadResponseError,
@@ -255,19 +255,20 @@ def _as_integration_error(error: NavsatError) -> IntegrationError:
     return IntegrationError(message)
 
 
-def _draft_url_policy_applies() -> bool:
-    """Whether the runner's outbound URL policy for drafts is in force: a Test Connection on an unsaved connection,
-    with EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES on in the deployment."""
-    return bool(ephemeral_run.get() and settings.EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES)
+def _url_policy_applies() -> bool:
+    """Whether Test Connection checks the feed URL against the runner's outbound URL policy: when
+    EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES is on in the deployment, for every connection. On an unsaved one the
+    URL comes from the request; on a saved one it can too, as the runner merges the request's config_overrides into
+    the saved Authentication settings."""
+    return bool(settings.EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES)
 
 
-async def _check_draft_feed_url(url: str):
+async def _check_feed_url(url: str):
     """Apply the runner's outbound URL policy for drafts to a feed URL, or a redirect's target.
 
-    On a draft the runner checks only the draft's base_url, but NAVSAT reads the feed URL in the submitted
-    Authentication settings, which is just as request-controlled. Saved connections are left alone, as the runner
-    leaves their base_url. Raises ValueError, with text that names only the host and resolved address (never the
-    path, which holds the credentials), when refused.
+    The runner checks only a draft's base_url, but NAVSAT reads the feed URL in the Authentication settings, which
+    a Test Connection request can set, on a saved connection as on a draft. Raises ValueError, with text that names
+    only the host and resolved address (never the path, which holds the credentials), when refused.
     """
     await validate_outbound_url(url, allowlist=settings.EPHEMERAL_BASE_URL_ALLOWLIST, what="NAVSAT feed URL")
 
@@ -280,12 +281,12 @@ async def action_auth(integration: Integration, action_config: AuthenticateConfi
     except IntegrationConfigurationError as e:
         return {"valid_credentials": False, "error": e.message}
     check_redirect = None
-    if _draft_url_policy_applies():
+    if _url_policy_applies():
         try:
-            await _check_draft_feed_url(feed_url)
+            await _check_feed_url(feed_url)
         except ValueError as e:
             return {"valid_credentials": False, "error": str(e)}
-        check_redirect = _check_draft_feed_url  # each hop too, before it's sent
+        check_redirect = _check_feed_url  # each hop too, before it's sent
     try:
         feed = await _within_fetch_time(client.fetch_feed(feed_url, check_redirect=check_redirect))
     except ValueError as e:  # a redirect the policy refused

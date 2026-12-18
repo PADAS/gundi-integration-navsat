@@ -133,7 +133,7 @@ def test_a_connection_without_auth_settings_says_so():
         handlers._get_feed_url(integration)
 
 
-# Test Connection on a draft: the feed URL gets the runner's outbound URL policy (as Bidtrack, Mireo, Wells Fargo)
+# Test Connection: the feed URL gets the runner's outbound URL policy for drafts (as Bidtrack, Mireo, Wells Fargo)
 
 @pytest.fixture
 def draft_run():
@@ -199,9 +199,9 @@ async def test_draft_auth_checks_each_redirect_before_following_it(mocker, draft
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy_on, is_draft", [(False, True), (True, False)])
-async def test_the_feed_url_isnt_checked_when_the_runner_wouldnt_check_a_base_url(mocker, feed, policy_on, is_draft):
-    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES", policy_on)
+@pytest.mark.parametrize("is_draft", [True, False])
+async def test_the_feed_url_isnt_checked_with_the_policy_off(mocker, feed, is_draft):
+    mocker.patch.object(settings, "EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES", False)
     resolver = resolve(mocker, {"ws.navsat.example": "169.254.169.254"})
     feed.respond(200, json=[VEHICLE])
     token = ephemeral_run.set(is_draft)
@@ -211,6 +211,59 @@ async def test_the_feed_url_isnt_checked_when_the_runner_wouldnt_check_a_base_ur
         ephemeral_run.reset(token)
     assert result == {"valid_credentials": True, "vehicles": 1}
     assert not resolver.called
+
+
+# A saved connection's Test Connection can carry a feed URL in the request too (the runner merges the request's
+# config_overrides into the auth settings), so it gets the same policy (Chris's review on #1).
+
+@pytest.mark.asyncio
+async def test_a_saved_connections_test_refuses_a_feed_url_on_a_private_address(mocker, url_policy_on):
+    resolve(mocker, {"kubernetes.default.svc": "10.96.0.1"})
+    with respx.mock(assert_all_called=False) as mock:
+        anything = mock.route().respond(200, json=[VEHICLE])
+        result = await auth("https://kubernetes.default.svc/ws/feed/ACCOUNT0/K3Y0/12345/0/todos")
+    assert result["valid_credentials"] is False and "private or reserved" in result["error"]
+    assert_no_secret(result)
+    assert not anything.called
+
+
+@pytest.mark.asyncio
+async def test_a_saved_connections_test_checks_each_redirect_before_following_it(mocker, url_policy_on):
+    resolve(mocker, {"ws.navsat.example": "93.184.216.34", "internal.example": "10.0.0.5"})
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(FEED_URL).respond(302, headers={"location": "https://internal.example/ws/feed/ACCOUNT0/K3Y0"})
+        internal = mock.route(host="internal.example").respond(200, json=[VEHICLE])
+        result = await auth()
+    assert result["valid_credentials"] is False and "private or reserved" in result["error"]
+    assert not internal.called
+
+
+@pytest.mark.asyncio
+async def test_a_saved_connections_test_reads_a_feed_url_the_policy_allows(mocker, url_policy_on, feed):
+    resolve(mocker, {"ws.navsat.example": "93.184.216.34"})
+    feed.respond(200, json=[VEHICLE])
+    assert await auth() == {"valid_credentials": True, "vehicles": 1}
+
+
+@pytest.mark.asyncio
+async def test_saved_test_connection_through_the_runner_refuses_an_overridden_private_feed_url(mocker, url_policy_on):
+    """End to end through the runner's saved-connection path, with the feed URL in config_overrides."""
+    from app.services import action_runner
+    resolve(mocker, {"kubernetes.default.svc": "10.96.0.1"})
+    mocker.patch.object(action_runner, "publish_event", AsyncMock())
+    saved = SimpleNamespace(id=uuid.uuid4(), base_url="", type=SimpleNamespace(value="navsat"),
+                            configurations=[SimpleNamespace(action=SimpleNamespace(value="auth"),
+                                                            data={"feed_url": FEED_URL})])
+    mocker.patch.object(action_runner, "config_manager", SimpleNamespace(
+        get_integration_details=AsyncMock(return_value=saved),
+        get_action_configuration=AsyncMock(return_value=saved.configurations[0])))
+    with respx.mock(assert_all_called=False) as mock:
+        anything = mock.route().respond(200, json=[VEHICLE])
+        result = await action_runner.execute_action(
+            integration_id=str(saved.id), action_id="auth",
+            config_overrides={"feed_url": "https://kubernetes.default.svc/x"})
+    assert result["valid_credentials"] is False and "private or reserved" in result["error"]
+    assert not anything.called
 
 
 @pytest.mark.asyncio
