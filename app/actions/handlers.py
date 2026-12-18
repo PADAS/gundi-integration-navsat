@@ -10,7 +10,7 @@ import functools
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Awaitable, Dict, List, Optional, Set, Tuple
+from typing import Awaitable, Dict, List, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 import httpx
@@ -110,15 +110,21 @@ END_OF_RUN_SECONDS = (SAVE_TIMEOUT_SECONDS + FINISH_TIMEOUT_SECONDS + RUN_LOCK_R
 
 # Gundi statuses that reject the observations sent rather than the integration. A rejected request is split
 # in halves and sent again, so only the observations Gundi refuses are rejected. A position Gundi refuses on
-# its own is kept: not saved as sent, so it's tried again next run. It is skipped for good only on its own
+# its own is kept: not saved as sent, so it's tried again next run. Its vehicle is paused only on its own
 # history (see _ObservationsPuller._settle_refusals). A chunk left unsplit because the split budget is spent is
 # kept too, and the rest of the batch is still sent. Any other Gundi failure (its login included) is the same
 # for every vehicle, so it ends the run.
 GUNDI_REJECTED_DATA_STATUSES = frozenset({400, 413, 422})
 GUNDI_SPLIT_REQUESTS_PER_RUN = 50
-# A position Gundi refuses on its own in this many runs in which it accepted other positions is skipped.
-# At one run every 5 minutes, a quarter of an hour.
+# A vehicle whose positions Gundi refuses on their own in this many runs in which it accepted other positions, with
+# none of its own accepted since, is paused: its position is skipped. At one run every 5 minutes, a quarter of an
+# hour. The count is the vehicle's, not one position's: trackers refresh their time even when parked.
 LONE_REFUSAL_RUNS_BEFORE_SKIP = 3
+# For this long; then its newest position is tried again (alone): one request an hour while Gundi keeps refusing it.
+REFUSED_VEHICLE_PAUSE_SECONDS = 3600
+# A vehicle Gundi has refused on its own before is sent alone, after the batches, so it can't make a batch of
+# healthy vehicles be split or held; at most this many a run (the oldest positions first).
+LONE_SENDS_PER_RUN = 50
 
 # A position dated more than this past now is skipped and its vehicle's saved time not moved, so a clock
 # running fast can't stop the vehicle until that date. A saved time further out than this is damaged and
@@ -128,6 +134,7 @@ FUTURE_TOLERANCE_MS = 3600 * 1000
 # Why a vehicle's position isn't sent, as counted in the run's result.
 UNCHANGED, DUPLICATE, ZERO_POSITION, OUT_OF_RANGE, IN_THE_FUTURE, TOO_OLD = (
     "unchanged", "duplicate", "zero_position", "out_of_range", "in_the_future", "too_old")
+PAUSED = "paused_after_refusals"  # its vehicle paused after Gundi refused it (reported when it was paused)
 # The ones worth a warning: the vehicle can't be placed. (Unchanged and duplicate positions are normal.)
 REPORTED_DROPS = (ZERO_POSITION, OUT_OF_RANGE, IN_THE_FUTURE, TOO_OLD)
 # A position dated before this is a placeholder or junk, not a fix: "0" or a bare date read as epoch seconds
@@ -414,14 +421,29 @@ def _last_sent_ms(state, now_ms: int) -> Optional[int]:
     return value
 
 
-def _refused_runs(state, at_ms: int) -> Optional[int]:
-    """In how many runs Gundi has refused this position on its own while accepting other positions; None if it
-    hasn't refused it before (another position of the vehicle, or damaged state)."""
+class _Refusal(NamedTuple):
+    at_ms: int  # the vehicle's last position Gundi refused
+    runs: int  # runs in which Gundi refused its positions on their own while accepting others, since it accepted one
+    paused_until_ms: Optional[int]
+
+
+def _int(value) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _refusal(state, now_ms: int) -> Optional[_Refusal]:
+    """A vehicle's refusal history; None if there's none (Gundi accepted its last position sent) or it's damaged.
+    A pause further ahead than REFUSED_VEHICLE_PAUSE_SECONDS is damaged too, and ignored: it would stop the vehicle
+    until then."""
     refused = state.get("refused") if isinstance(state, dict) else None
-    if not isinstance(refused, dict) or refused.get("at") != at_ms:
+    if not isinstance(refused, dict):
         return None
-    runs = refused.get("runs")
-    return runs if isinstance(runs, int) and not isinstance(runs, bool) and runs >= 0 else None
+    at_ms, runs, paused_until_ms = (_int(refused.get(key)) for key in ("at", "runs", "paused_until_ms"))
+    if at_ms is None or runs is None or runs < 0:
+        return None
+    if paused_until_ms is not None and paused_until_ms > now_ms + REFUSED_VEHICLE_PAUSE_SECONDS * 1000:
+        paused_until_ms = None
+    return _Refusal(at_ms, runs, paused_until_ms)
 
 
 def _without_observations(error: Exception) -> Exception:
@@ -537,22 +559,34 @@ class _ObservationsPuller:
         for vehicle, state in zip(vehicles, states):
             self.saved[vehicle.unit_id] = state if isinstance(state, dict) else {}
             last = _last_sent_ms(state, now_ms)
-            at_ms = _ms(vehicle.recorded_at)
-            # A position skipped after its refusals is skipped by its own time: one dated ahead of now is later
-            # than its saved sent time (never ahead of now), and would otherwise be sent again.
-            skipped = (_refused_runs(state, at_ms) or 0) >= LONE_REFUSAL_RUNS_BEFORE_SKIP
-            if (last is not None and at_ms <= last) or skipped:
+            refusal = _refusal(state, now_ms)
+            if last is not None and _ms(vehicle.recorded_at) <= last:
                 _count(self.skipped, UNCHANGED)
+            elif refusal is not None and refusal.paused_until_ms is not None and now_ms < refusal.paused_until_ms:
+                _count(self.skipped, PAUSED)
             else:
                 changed.append(vehicle)
         return changed
 
+    def _refused_on_its_own_before(self, vehicle: Vehicle) -> bool:
+        """Whether Gundi has refused this vehicle's positions on their own while accepting others, since it last
+        accepted one. (Not for a vehicle whose state couldn't be read: its history is unknown.)"""
+        refusal = _refusal(self.saved.get(vehicle.unit_id), self.now_ms)
+        return vehicle.unit_id not in self.unread and refusal is not None and refusal.runs >= 1
+
     # Sending
 
     async def _send(self, vehicles: List[Vehicle]):
+        """Send in batches; then, alone, up to LONE_SENDS_PER_RUN vehicles Gundi has refused on their own before,
+        so they don't use up the split budget and get healthy vehicles held with them. Those past that are left for
+        next run."""
         self.to_send = len(vehicles)
-        for start in range(0, len(vehicles), OBSERVATIONS_BATCH_SIZE):
-            batch = vehicles[start:start + OBSERVATIONS_BATCH_SIZE]
+        alone = [vehicle for vehicle in vehicles if self._refused_on_its_own_before(vehicle)]
+        batched = [vehicle for vehicle in vehicles if not self._refused_on_its_own_before(vehicle)]
+        chunks = ([batched[start:start + OBSERVATIONS_BATCH_SIZE]
+                   for start in range(0, len(batched), OBSERVATIONS_BATCH_SIZE)]
+                  + [[vehicle] for vehicle in alone[:LONE_SENDS_PER_RUN]])
+        for batch in chunks:
             held: List[Vehicle] = []
             try:
                 await self._post(batch, held)
@@ -618,23 +652,22 @@ class _ObservationsPuller:
         send.result()  # the send's own outcome: returns, or raises its error
 
     async def _settle_refusals(self):
-        """Skip, or keep for next run, each position Gundi refused on its own this run.
+        """Pause, or keep for next run, each vehicle whose position Gundi refused on its own this run.
 
-        Only the position's own history proves it's at fault. The feed lists one position per vehicle, so no other
-        position of the vehicle is sent with it, and other vehicles' being accepted in the same run proves only that
-        Gundi is up. Skipped on that evidence alone, a problem with one vehicle's data would lose its positions one
-        run at a time (cdip-integrations/v2-connector-issues.md, issue 1). So a refused position is kept: not saved
-        as sent, so it's sent again every run. The runs in which Gundi refused it while accepting other positions
-        are counted in the vehicle's state, and it's skipped once that count reaches LONE_REFUSAL_RUNS_BEFORE_SKIP.
+        Only the vehicle's own history proves it's at fault. Other vehicles' being accepted in the same run proves
+        only that Gundi is up; paused on that evidence alone, a passing problem with one vehicle would lose its
+        positions (cdip-integrations/v2-connector-issues.md, issue 1). So a refused position is kept: not saved as
+        sent, so it's sent again next run (alone, see _send). The runs in which Gundi refused the vehicle's positions
+        while accepting others are counted in its state, across its positions (trackers refresh their time even when
+        parked), and it's paused for REFUSED_VEHICLE_PAUSE_SECONDS once the count reaches
+        LONE_REFUSAL_RUNS_BEFORE_SKIP. An accepted position clears the count.
         A run in which Gundi accepts nothing counts for none:
-        - if Gundi refused something it hadn't refused before, perhaps it refuses everything: the run fails;
-        - if it refused only positions it had refused before (a parked vehicle's, sent alone), nothing new is
-          learnt: they're kept quietly, so one bad position can't fail every run.
-        So a parked vehicle's refused position is sent again every run (one small request) until other positions
-        are accepted in LONE_REFUSAL_RUNS_BEFORE_SKIP runs: overnight, with the whole fleet parked, all night. And
-        should Gundi refuse everything while every vehicle is parked, runs stay quiet (with the daily warning) until
-        a vehicle moves: its new position is a new refusal, and the run fails.
-        A new position of the vehicle starts again; an accepted one clears the count.
+        - if Gundi refused a vehicle it hadn't refused before, perhaps it refuses everything: the run fails;
+        - if it refused only vehicles it had refused on their own before, or positions it had refused before (a
+          parked vehicle's, sent again), nothing new is learnt: they're kept quietly, so one bad vehicle can't fail
+          every run (at night, say, when it's the only one with a new position).
+        So should Gundi refuse everything while every vehicle is parked, runs stay quiet (with the daily warning)
+        until a vehicle moves: its new position is a new refusal, and the run fails.
         """
         # A vehicle whose state couldn't be read has an unknown refusal history: its refusal isn't taken for a new
         # one, and its state isn't written over (which would erase its sent time and restart its count). It's
@@ -644,19 +677,27 @@ class _ObservationsPuller:
         self.held.extend(vehicle.unit_id for vehicle in unknown)
         if not self.accepted and self.refusal is not None:
             self.new_refusal_of_everything = self.budget_held or any(
-                _refused_runs(self.saved.get(vehicle.unit_id), _ms(vehicle.recorded_at)) is None
-                for vehicle in known)
+                not self._refused_before(vehicle) for vehicle in known)
         if not known:
             return
         skip, keep = [], []
         for vehicle in known:
-            at_ms = _ms(vehicle.recorded_at)
-            runs = (_refused_runs(self.saved.get(vehicle.unit_id), at_ms) or 0) + bool(self.accepted)
-            (skip if runs >= LONE_REFUSAL_RUNS_BEFORE_SKIP else keep).append((vehicle, {"at": at_ms, "runs": runs}))
+            refusal = _refusal(self.saved.get(vehicle.unit_id), self.now_ms)
+            refused = {"at": _ms(vehicle.recorded_at), "runs": (refusal.runs if refusal else 0) + bool(self.accepted)}
+            if refused["runs"] >= LONE_REFUSAL_RUNS_BEFORE_SKIP:
+                paused_until_ms = self.now_ms + REFUSED_VEHICLE_PAUSE_SECONDS * 1000
+                skip.append((vehicle, {**refused, "paused_until_ms": paused_until_ms}))
+            else:
+                keep.append((vehicle, refused))
         self.rejected.extend(vehicle.unit_id for vehicle, _ in skip)
         self.held.extend(vehicle.unit_id for vehicle, _ in keep)
         await self._save([(vehicle, {**self._sent_state(vehicle), "refused": refused}) for vehicle, refused in skip]
                          + [(vehicle, {**self._kept_state(vehicle), "refused": refused}) for vehicle, refused in keep])
+
+    def _refused_before(self, vehicle: Vehicle) -> bool:
+        """Whether Gundi has refused this vehicle on its own before, or this very position."""
+        refusal = _refusal(self.saved.get(vehicle.unit_id), self.now_ms)
+        return refusal is not None and (refusal.runs >= 1 or refusal.at_ms == _ms(vehicle.recorded_at))
 
     async def _finish(self):
         """Settle the refusals, then report, all within FINISH_TIMEOUT_SECONDS: past it, the rest is logged and
@@ -784,7 +825,8 @@ class _ObservationsPuller:
             await self._warn_once_a_day(
                 REJECTED_BY_GUNDI,
                 f"Gundi refused the positions of {_plural(len(self.rejected) + len(self.held), 'vehicle')}: "
-                f"{len(self.held)} to be sent again next run, {len(self.rejected)} skipped after being refused in "
+                f"{len(self.held)} to be sent again next run, {len(self.rejected)} paused for "
+                f"{REFUSED_VEHICLE_PAUSE_SECONDS // 3600} h after being refused in "
                 f"{LONE_REFUSAL_RUNS_BEFORE_SKIP} runs",
                 held=self.held[:REPORT_SAMPLE_SIZE], skipped=self.rejected[:REPORT_SAMPLE_SIZE],
                 reported=f"at most once every {REPORT_EVERY_SECONDS // 3600} h")

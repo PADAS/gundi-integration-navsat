@@ -457,8 +457,8 @@ def formatted(error):
 
 
 @pytest.mark.asyncio
-async def test_a_refused_position_is_skipped_after_three_runs_in_which_gundi_accepts_others(navsat, state, sent,
-                                                                                            warnings, integration):
+async def test_a_refused_vehicle_is_paused_after_three_runs_in_which_gundi_accepts_others(navsat, state, sent,
+                                                                                          warnings, integration):
     at_ms = int((NOW - timedelta(minutes=5)).timestamp() * 1000)
     sent.side_effect = refusing("2")
     for run in (1, 2):
@@ -470,8 +470,10 @@ async def test_a_refused_position_is_skipped_after_three_runs_in_which_gundi_acc
     navsat.vehicles = [vehicle("1", at=NOW), vehicle("2", at=NOW - timedelta(minutes=5))]
     result = await pull(integration)
     assert result["rejected_by_gundi"] == 1 and result["held_for_next_run"] == 0
-    # skipped: not tried again every run
-    assert state.vehicle(integration, "2") == {"last_sent_ms": at_ms, "refused": {"at": at_ms, "runs": 3}}
+    # paused: not tried again every run
+    paused_until_ms = int(NOW.timestamp() * 1000) + handlers.REFUSED_VEHICLE_PAUSE_SECONDS * 1000
+    assert state.vehicle(integration, "2") == {"last_sent_ms": at_ms,
+                                               "refused": {"at": at_ms, "runs": 3, "paused_until_ms": paused_until_ms}}
     sent.reset_mock()
     await pull(integration)
     assert "2" not in sources(sent)
@@ -510,18 +512,16 @@ async def test_whether_a_refusal_counts_doesnt_depend_on_the_order_sent(navsat, 
 
 
 @pytest.mark.asyncio
-async def test_a_new_position_starts_the_count_again_and_an_accepted_one_clears_it(navsat, state, sent, warnings,
-                                                                                   integration):
+async def test_a_new_position_keeps_the_count_and_an_accepted_one_clears_it(navsat, state, sent, warnings,
+                                                                             integration):
+    # The count is the vehicle's: a new position doesn't start it again (Chris's review on #1).
     sent.side_effect = refusing("2")
     for run in (1, 2):
         navsat.vehicles = [vehicle("1", at=NOW - timedelta(minutes=4 - run)), vehicle("2", at=NOW - timedelta(minutes=5))]
         await pull(integration)
     assert state.vehicle(integration, "2")["refused"]["runs"] == 2
+    sent.side_effect = None  # Gundi accepts vehicle 2's new position: the count is cleared
     navsat.vehicles = [vehicle("1", at=NOW), vehicle("2", at=NOW - timedelta(minutes=1))]
-    await pull(integration)
-    assert state.vehicle(integration, "2")["refused"] == {"at": int((NOW - timedelta(minutes=1)).timestamp() * 1000),
-                                                         "runs": 1}
-    sent.side_effect = None
     await pull(integration)
     assert state.vehicle(integration, "2") == {"last_sent_ms": int((NOW - timedelta(minutes=1)).timestamp() * 1000)}
 
@@ -860,8 +860,8 @@ async def test_a_refused_vehicle_whose_state_couldnt_be_read_is_left_alone(navsa
 
 
 @pytest.mark.asyncio
-async def test_a_position_dated_ahead_stays_skipped_once_skipped(navsat, state, sent, warnings, integration):
-    # Its sent time is saved as now, earlier than its own: it must still not be sent again every run.
+async def test_a_position_dated_ahead_stays_skipped_once_paused(navsat, state, sent, warnings, integration):
+    # Its sent time is saved as now, earlier than its own: the pause still keeps it from being sent every run.
     ahead = NOW + timedelta(minutes=30)
     sent.side_effect = refusing("1")
     for run in range(handlers.LONE_REFUSAL_RUNS_BEFORE_SKIP):
@@ -871,7 +871,7 @@ async def test_a_position_dated_ahead_stays_skipped_once_skipped(navsat, state, 
     sent.reset_mock()
     navsat.vehicles = [vehicle("1", at=ahead)]
     result = await pull(integration)  # alone, and refused, it would fail the run as a new refusal
-    assert sent.call_count == 0 and result["skipped"] == {"unchanged": 1}
+    assert sent.call_count == 0 and result["skipped"] == {handlers.PAUSED: 1}
 
 
 @pytest.mark.asyncio
@@ -885,6 +885,118 @@ async def test_a_total_refusal_while_the_fleet_is_parked_fails_once_a_vehicle_mo
     navsat.vehicles = [vehicle("1", at=NOW - timedelta(minutes=1)), vehicle("2")]
     with pytest.raises(GundiAPIError):  # a new position, refused: the run fails again
         await pull(integration)
+
+
+# A vehicle's refusals count across its positions (trackers refresh their time even when parked), until Gundi
+# accepts one (Chris's review on #1).
+
+def sent_alone(sent):
+    return [call.kwargs["observations"][0]["source"] for call in sent.call_args_list
+            if len(call.kwargs["observations"]) == 1]
+
+
+@pytest.mark.asyncio
+async def test_a_vehicle_refused_with_each_new_position_is_paused_after_three_runs(navsat, state, sent, warnings,
+                                                                                   integration):
+    sent.side_effect = refusing("2")
+    for run in range(3):
+        # Both move every run: Gundi accepts 1, refuses each new position of 2.
+        navsat.vehicles = [vehicle("1", at=NOW - timedelta(minutes=9 - run)),
+                           vehicle("2", at=NOW - timedelta(minutes=8 - run))]
+        result = await pull(integration)
+        assert state.vehicle(integration, "2")["refused"]["runs"] == run + 1
+    assert result["rejected_by_gundi"] == 1 and result["held_for_next_run"] == 0
+    assert any(title.startswith("Gundi refused") for title in titles(warnings))
+    sent.reset_mock()
+    navsat.vehicles = [vehicle("1", at=NOW - timedelta(minutes=5)), vehicle("2", at=NOW - timedelta(minutes=4))]
+    result = await pull(integration)
+    assert sources(sent) == ["1"] and result["skipped"] == {handlers.PAUSED: 1}
+
+
+@pytest.mark.asyncio
+async def test_a_paused_vehicle_is_tried_again_after_the_pause_and_cleared_when_accepted(navsat, state, sent,
+                                                                                         warnings, integration):
+    sent.side_effect = refusing("2")
+    for run in range(3):
+        navsat.vehicles = [vehicle("1", at=NOW - timedelta(minutes=9 - run)),
+                           vehicle("2", at=NOW - timedelta(minutes=8 - run))]
+        await pull(integration)
+    navsat.now += handlers.REFUSED_VEHICLE_PAUSE_SECONDS + 1
+    later = datetime.fromtimestamp(navsat.now, timezone.utc)
+    sent.reset_mock()
+    navsat.vehicles = [vehicle("1", at=later - timedelta(minutes=2)), vehicle("2", at=later - timedelta(minutes=1))]
+    result = await pull(integration)  # tried once, alone, and refused again: paused again
+    assert sent_alone(sent).count("2") == 1 and result["rejected_by_gundi"] == 1
+    navsat.now += handlers.REFUSED_VEHICLE_PAUSE_SECONDS + 1
+    later = datetime.fromtimestamp(navsat.now, timezone.utc)
+    sent.side_effect = None
+    navsat.vehicles = [vehicle("2", at=later - timedelta(minutes=1))]
+    await pull(integration)
+    assert state.vehicle(integration, "2") == {"last_sent_ms": int((later - timedelta(minutes=1)).timestamp() * 1000)}
+
+
+@pytest.mark.asyncio
+async def test_a_known_refused_vehicle_refused_alone_doesnt_fail_the_run(navsat, state, sent, warnings, integration):
+    # At night: the fleet parked, and only the vehicle Gundi keeps refusing has a new position.
+    sent.side_effect = refusing("2")
+    navsat.vehicles = [vehicle("1", at=NOW - timedelta(minutes=9)), vehicle("2", at=NOW - timedelta(minutes=8))]
+    await pull(integration)
+    for minute in (7, 6):
+        navsat.vehicles = [vehicle("1", at=NOW - timedelta(minutes=9)),
+                           vehicle("2", at=NOW - timedelta(minutes=minute))]
+        result = await pull(integration)  # doesn't raise
+        assert result["held_for_next_run"] == 1 and result["observations_sent"] == 0
+    assert state.vehicle(integration, "2")["refused"]["runs"] == 1  # nothing accepted: not counted
+
+
+@pytest.mark.asyncio
+async def test_known_refused_vehicles_are_sent_alone_and_stop_holding_healthy_ones(navsat, state, sent, warnings,
+                                                                                   integration):
+    bad = {"10", "60", "110", "160", "185"}
+    sent.side_effect = refusing(*bad)
+    results = []
+    for run in range(3):
+        navsat.vehicles = [vehicle(str(n), at=NOW - timedelta(seconds=900 - 300 * run - n)) for n in range(200)]
+        sent.reset_mock()
+        results.append(await pull(integration))
+    # The first run's split budget can't isolate them all (31 held); from the second on, every healthy one is sent.
+    assert results[0]["held_for_next_run"] > len(bad)
+    assert [result["observations_sent"] for result in results[1:]] == [195, 195]
+    last = results[-1]
+    assert last["held_for_next_run"] + last["rejected_by_gundi"] == len(bad)
+    assert sorted(sent_alone(sent)) == sorted(bad) and sent.call_count == 1 + len(bad)  # one batch, then each alone
+    assert all(not bad & {o["source"] for o in call.kwargs["observations"]}
+               for call in sent.call_args_list if len(call.kwargs["observations"]) > 1)
+
+
+@pytest.mark.asyncio
+async def test_at_most_so_many_known_refused_vehicles_are_sent_a_run(navsat, state, sent, warnings, integration,
+                                                                     mocker):
+    mocker.patch.object(handlers, "LONE_SENDS_PER_RUN", 2)
+    for unit_id in "2345":
+        state.put_vehicle(integration, unit_id, {"refused": {"at": 1, "runs": 1}})
+    navsat.vehicles = [vehicle(str(n), at=NOW - timedelta(minutes=n)) for n in range(1, 6)]
+    result = await pull(integration)
+    assert sources(sent) == ["1", "5", "4"]  # the healthy batch, then the two oldest known-refused, alone
+    assert result["left_for_next_run"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paused_until", [10 ** 15, "x", True])
+async def test_a_damaged_pause_is_ignored(navsat, state, sent, warnings, integration, paused_until):
+    state.put_vehicle(integration, "1", {"refused": {"at": 1, "runs": 3, "paused_until_ms": paused_until}})
+    navsat.vehicles = [vehicle("1")]
+    await pull(integration)
+    assert sources(sent) == ["1"]
+
+
+@pytest.mark.asyncio
+async def test_gundi_refusing_everything_keeps_failing_while_vehicles_move(navsat, state, sent, warnings, integration):
+    sent.side_effect = gundi_error(422)
+    for run in range(4):
+        navsat.vehicles = [vehicle(str(n), at=NOW - timedelta(minutes=9 - run, seconds=n)) for n in range(3)]
+        with pytest.raises(GundiAPIError):
+            await pull(integration)
 
 
 @pytest.mark.asyncio
